@@ -13,6 +13,7 @@ vars:
   PROJECT_NAME: harbor-satellite
   REGISTRY_NAME: test-registry
   DEST_NAMESPACE: test-group
+  CACHE_REPOSITORY: cached
 
 tasks:
   test:
@@ -39,6 +40,22 @@ tasks:
       - task: register-satellite-byo
       - task: verify-byo
       - echo "BYO registry E2E test passed"
+
+  test-cache:
+    desc: Run proxy cache mode E2E test
+    cmds:
+      - task: setup
+      - defer: { task: cleanup }
+      - task: wait-harbor
+      - task: wait-groundcontrol
+      - task: init-harbor
+      - task: init-groundcontrol
+      - task: register-satellite
+        vars: { PROXY_MODE: cache }
+      - task: verify
+      - task: push-cache-image
+      - task: verify-cache
+      - echo "Proxy cache mode E2E test passed"
 
   test-spiffe:
     desc: Run SPIFFE join token E2E test
@@ -382,6 +399,7 @@ tasks:
   register-satellite:
     desc: Register satellite and start it
     vars:
+      PROXY_MODE: '{{.PROXY_MODE | default "proxy"}}'
       GC_TOKEN:
         sh: |
           curl -sf -X POST {{.GROUNDCONTROL_URL}}/login \
@@ -416,6 +434,7 @@ tasks:
           -e GROUND_CONTROL_URL="http://gc:8080" \
           -e HARBOR_REGISTRY_URL="{{.HARBOR_INTERNAL_URL}}" \
           -e REGISTRY_DATA_DIR=/data/oci \
+          -e PROXY_MODE="{{.PROXY_MODE}}" \
           -e JSON_LOGGING=true \
           satellite:e2e
 
@@ -448,6 +467,70 @@ tasks:
         docker logs satellite 2>&1
         echo "---"
         exit 1
+
+  push-cache-image:
+    desc: Push an image that no group lists, so the satellite can only get it through a proxy miss
+    cmds:
+      - |
+        echo "Waiting for the Harbor replication run to finish..."
+        for i in $(seq 1 30); do
+          STATUS=$(curl -sf "{{.HARBOR_API}}/replication/executions?policy_id=1" \
+            -u {{.HARBOR_ADMIN_USER}}:{{.HARBOR_ADMIN_PASSWORD}} | grep -o '"status":"[A-Za-z]*"' | head -n 1)
+          case "$STATUS" in
+            *InProgress*|"") sleep 5 ;;
+            *) echo "Replication run finished: $STATUS"; break ;;
+          esac
+        done
+
+        echo "Pushing {{.PROJECT_NAME}}/{{.CACHE_REPOSITORY}}:latest..."
+        docker tag alpine:latest localhost:8080/{{.PROJECT_NAME}}/{{.CACHE_REPOSITORY}}:latest
+        docker push localhost:8080/{{.PROJECT_NAME}}/{{.CACHE_REPOSITORY}}:latest 2>/dev/null || \
+          docker push localhost:8080/{{.PROJECT_NAME}}/{{.CACHE_REPOSITORY}}:latest --tls-verify=false
+
+  verify-cache:
+    desc: Pull through the cache-mode proxy, then prove later pulls make no upstream requests
+    vars:
+      PULL_SCRIPT: "{{.ROOT_DIR}}/test/e2e/scripts/proxy-pull.sh"
+      REPO: "{{.PROJECT_NAME}}/{{.CACHE_REPOSITORY}}"
+    cmds:
+      - |
+        upstream_requests() {
+          docker logs registry 2>&1 | grep -c "/v2/{{.REPO}}/" || true
+        }
+        pull() {
+          docker exec -i satellite sh -s -- "{{.REPO}}" latest < "{{.PULL_SCRIPT}}"
+        }
+        fail() {
+          echo "FAIL: $1"
+          echo "--- satellite logs ---"
+          docker logs satellite 2>&1 | tail -50
+          exit 1
+        }
+
+        echo "Pull 1: cache miss, filled from Harbor"
+        BEFORE=$(upstream_requests)
+        pull || fail "first pull through the proxy failed"
+        AFTER_FIRST=$(upstream_requests)
+        echo "Harbor registry requests for {{.REPO}}: $BEFORE before, $AFTER_FIRST after"
+        [ "$AFTER_FIRST" -gt "$BEFORE" ] || fail "the first pull should reach Harbor; is the registry logging requests?"
+
+        docker exec satellite grep -q '"{{.REPO}}:latest"' /data/oci/cache-records.json || \
+          fail "cache-records.json does not list {{.REPO}}:latest"
+        if docker exec satellite grep -q '{{.PROJECT_NAME}}/alpine' /data/oci/cache-records.json; then
+          fail "replicated content must not be recorded as cached"
+        fi
+
+        echo "Pull 2: served from the local cache"
+        pull || fail "second pull through the proxy failed"
+        AFTER_SECOND=$(upstream_requests)
+        [ "$AFTER_SECOND" -eq "$AFTER_FIRST" ] || \
+          fail "the second pull made $((AFTER_SECOND - AFTER_FIRST)) upstream requests"
+        echo "Second pull made no upstream requests"
+
+        echo "Pull 3: Harbor stopped"
+        docker stop core registry > /dev/null
+        pull || fail "pull with Harbor stopped failed"
+        echo "Cached content is served with Harbor unreachable"
 
   generate-join-token:
     desc: Register satellite and generate SPIFFE join token

@@ -19,6 +19,7 @@ import (
 	"github.com/container-registry/harbor-satellite/internal/satellite/events"
 	"github.com/container-registry/harbor-satellite/internal/satellite/hotreload"
 	proxyhandler "github.com/container-registry/harbor-satellite/internal/satellite/proxy"
+	"github.com/container-registry/harbor-satellite/internal/satellite/proxy/cache"
 	proxyimage "github.com/container-registry/harbor-satellite/internal/satellite/proxy/process/image"
 	"github.com/container-registry/harbor-satellite/internal/satellite/store"
 	"github.com/container-registry/harbor-satellite/internal/satellite/watcher"
@@ -31,6 +32,9 @@ import (
 	"github.com/rs/zerolog"
 	"golang.org/x/sync/errgroup"
 )
+
+// cacheRecordsSaveInterval is how often changed proxy cache records are saved.
+const cacheRecordsSaveInterval = time.Minute
 
 // mirrorFlags is a custom flag type for cri and mirror mappings
 type mirrorFlags []string
@@ -123,7 +127,7 @@ func main() {
 	flag.StringVar(&opts.HarborRegistryURL, "harbor-registry-url", opts.HarborRegistryURL, "Override Harbor registry URL from Ground Control (e.g., http://10.0.0.1:8080)")
 	flag.BoolVar(&opts.DirectDelivery, "direct-delivery", opts.DirectDelivery, "[Experimental] Write image tarballs directly to k3s/RKE2 agent images directory")
 	flag.StringVar(&opts.ImageDir, "image-dir", opts.ImageDir, "Override image directory for direct delivery (auto-detected if empty)")
-	flag.Var(&opts.ProxyMode, "proxy-mode", "OCI proxy mode: proxy or replica")
+	flag.Var(&opts.ProxyMode, "proxy-mode", "OCI proxy mode: proxy, replica or cache")
 	flag.IntVar(&opts.ProxyPort, "proxy-port", opts.ProxyPort, "Local OCI registry proxy port")
 
 	flag.Parse()
@@ -207,7 +211,7 @@ func validateSatelliteOptions(opts SatelliteOptions) error {
 		return nil
 	}
 	if !opts.ProxyMode.Valid() {
-		return fmt.Errorf("--proxy-mode must be %q or %q, got %q", proxyhandler.ModeProxy, proxyhandler.ModeReplica, opts.ProxyMode)
+		return fmt.Errorf("--proxy-mode must be %q, %q or %q, got %q", proxyhandler.ModeProxy, proxyhandler.ModeReplica, proxyhandler.ModeCache, opts.ProxyMode)
 	}
 	if opts.ProxyPort < 1 || opts.ProxyPort > 65535 {
 		return fmt.Errorf("--proxy-port must be between 1 and 65535, got %d", opts.ProxyPort)
@@ -356,14 +360,23 @@ func run(opts SatelliteOptions, pathConfig *config.PathConfig, shutdownTimeout s
 		localStore    store.Store
 		remoteStore   store.Store
 	)
-	localStore, remoteStore, err = proxyStores(cm, pathConfig.StoreDir)
+	localStore, remoteStore, err = proxyStores(cm, opts.ProxyMode, pathConfig.StoreDir)
 	if err != nil {
 		return fmt.Errorf("initialize proxy stores: %w", err)
 	}
 
+	var (
+		cacheRecords *cache.Records
+		pullOptions  []proxyimage.PullOption
+	)
+	if opts.ProxyMode == proxyhandler.ModeCache {
+		cacheRecords = loadCacheRecords(pathConfig.StoreDir)
+		pullOptions = append(pullOptions, proxyimage.WithCacheRecords(cacheRecords))
+	}
+
 	proxyLifecycleCtx, cancelProxy := context.WithCancel(context.Background())
 	defer cancelProxy()
-	pullHandler, err := proxyimage.NewPull(proxyLifecycleCtx, opts.ProxyMode, localStore, remoteStore)
+	pullHandler, err := proxyimage.NewPull(proxyLifecycleCtx, opts.ProxyMode, localStore, remoteStore, pullOptions...)
 	if err != nil {
 		return fmt.Errorf("initialize OCI proxy pull handler: %w", err)
 	}
@@ -489,6 +502,13 @@ func run(opts SatelliteOptions, pathConfig *config.PathConfig, shutdownTimeout s
 		}
 	})
 
+	if cacheRecords != nil {
+		wg.Go(func() error {
+			cacheRecords.Run(ctx, cacheRecordsSaveInterval)
+			return nil
+		})
+	}
+
 	eventScheduler := events.NewEventScheduler(log)
 	s := satellite.NewSatellite(cm, criResults, pathConfig.StateFile, pathConfig.StoreDir, pathConfig.DesiredStateFile, eventScheduler)
 	s.SetStores(localStore, remoteStore)
@@ -508,7 +528,20 @@ func run(opts SatelliteOptions, pathConfig *config.PathConfig, shutdownTimeout s
 		}
 	}
 
-	return gracefulShutdown(ctx, log, s, proxyServer, wg, shutdownTimeout)
+	return gracefulShutdown(ctx, log, s, proxyServer, cacheRecords, wg, shutdownTimeout)
+}
+
+// loadCacheRecords reads the proxy cache records from the store directory. The
+// records only describe content that can be fetched again, so an unreadable
+// file is replaced by empty records instead of stopping the satellite.
+func loadCacheRecords(storeDir string) *cache.Records {
+	path := filepath.Join(storeDir, cache.FileName)
+	records, err := cache.Load(path, time.Now)
+	if err != nil {
+		fmt.Printf("warning: %v; starting with empty proxy cache records\n", err)
+		return cache.New(path, time.Now)
+	}
+	return records
 }
 
 func gracefulShutdown(
@@ -516,6 +549,7 @@ func gracefulShutdown(
 	log *zerolog.Logger,
 	s *satellite.Satellite,
 	proxyServer *http.Server,
+	cacheRecords *cache.Records,
 	wg *errgroup.Group,
 	shutdownTimeout string,
 ) error {
@@ -571,6 +605,13 @@ func gracefulShutdown(
 			log.Warn().Err(err).Msg("Failed to persist state during shutdown")
 		} else {
 			log.Info().Msg("State persisted successfully")
+		}
+		// The proxy has stopped serving and the periodic save has returned, so
+		// this is the last change to the records.
+		if cacheRecords != nil {
+			if err := cacheRecords.Save(); err != nil {
+				log.Warn().Err(err).Msg("Failed to save proxy cache records during shutdown")
+			}
 		}
 		if shutdownErr != nil {
 			return fmt.Errorf("runtime shutdown: %w", shutdownErr)
@@ -655,7 +696,11 @@ func resolveLocalRegistryEndpoint(proxyMode proxyhandler.Mode, proxyPort int) st
 	return net.JoinHostPort("127.0.0.1", strconv.Itoa(proxyPort))
 }
 
-func proxyStores(cm *config.ConfigManager, storeRoot string) (store.Store, store.Store, error) {
+func proxyStores(cm *config.ConfigManager, mode proxyhandler.Mode, storeRoot string) (store.Store, store.Store, error) {
+	if mode == proxyhandler.ModeCache && cm.GetOwnRegistry() {
+		return nil, nil, errors.New("proxy cache mode requires the local OCI store and does not support a BYO registry")
+	}
+
 	remoteStore, err := store.NewRegistryStoreWithOptions(func() (store.RegistryOptions, error) {
 		return store.ResolveSourceRegistry(cm)
 	})

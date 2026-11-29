@@ -11,7 +11,9 @@ import (
 	"time"
 
 	proxy "github.com/container-registry/harbor-satellite/internal/satellite/proxy"
+	"github.com/container-registry/harbor-satellite/internal/satellite/proxy/cache"
 	"github.com/container-registry/harbor-satellite/internal/satellite/store"
+	"github.com/container-registry/harbor-satellite/internal/shared/logger"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sync/singleflight"
 	"oras.land/oras-go/v2/errdef"
@@ -28,12 +30,25 @@ type pullHandler struct {
 	localStore   store.Store
 	remoteStore  store.Store
 	operations   singleflight.Group
+	// cacheRecords tracks fills and use in cache mode. It is nil in other modes.
+	cacheRecords *cache.Records
+}
+
+// PullOption configures NewPull.
+type PullOption func(*pullHandler)
+
+// WithCacheRecords tracks content filled on a miss and its later use. Only
+// cache mode records; other modes ignore it.
+func WithCacheRecords(records *cache.Records) PullOption {
+	return func(handler *pullHandler) {
+		handler.cacheRecords = records
+	}
 }
 
 // NewPull serves retained content from localStore and fills it from remoteStore
 // on a miss. The shared operation returns only an immutable descriptor; every
 // HTTP request opens and streams its own reader after the flight completes.
-func NewPull(lifecycleCtx context.Context, mode proxy.Mode, localStore, remoteStore store.Store) (proxy.HandlerFunc, error) {
+func NewPull(lifecycleCtx context.Context, mode proxy.Mode, localStore, remoteStore store.Store, options ...PullOption) (proxy.HandlerFunc, error) {
 	if lifecycleCtx == nil {
 		return nil, errors.New("image.NewPull: lifecycle context is required")
 	}
@@ -42,6 +57,14 @@ func NewPull(lifecycleCtx context.Context, mode proxy.Mode, localStore, remoteSt
 		mode:         mode,
 		localStore:   localStore,
 		remoteStore:  remoteStore,
+	}
+	for _, option := range options {
+		option(handler)
+	}
+	if mode != proxy.ModeCache {
+		handler.cacheRecords = nil
+	} else if handler.cacheRecords == nil {
+		return nil, errors.New("image.NewPull: cache mode requires cache records")
 	}
 	return handler.handle, nil
 }
@@ -82,6 +105,9 @@ func (p *pullHandler) handle(request *proxy.Request) error {
 		}
 		descriptor, err := p.localStore.Pull(fillCtx, artifact, resource)
 		if err == nil {
+			if p.cacheRecords != nil {
+				p.cacheRecords.MarkUsed(artifact.Reference())
+			}
 			return descriptor, nil
 		}
 		if !errors.Is(err, errdef.ErrNotFound) {
@@ -97,6 +123,7 @@ func (p *pullHandler) handle(request *proxy.Request) error {
 		if err := p.localStore.Replicate(fillCtx, p.remoteStore, []store.Artifact{artifact}); err != nil {
 			return nil, err
 		}
+		p.recordFill(fillCtx, artifact)
 		return p.localStore.Pull(fillCtx, artifact, resource)
 	})
 
@@ -131,6 +158,19 @@ func (p *pullHandler) handle(request *proxy.Request) error {
 		return errors.New("proxy image pull returned a nil content response")
 	}
 	return request.WriteContent(response)
+}
+
+// recordFill records a cache-mode fill and saves it right away, so a crash does
+// not lose track of content already in the store. A failed save does not fail
+// the pull; the periodic save retries it.
+func (p *pullHandler) recordFill(ctx context.Context, artifact store.Artifact) {
+	if p.cacheRecords == nil {
+		return
+	}
+	p.cacheRecords.RecordFill(artifact.Reference())
+	if err := p.cacheRecords.Save(); err != nil {
+		logger.FromContext(ctx).Warn().Err(err).Str("reference", artifact.Reference()).Msg("Failed to save proxy cache records after fill")
+	}
 }
 
 func pullArtifactFor(request *proxy.Request) (

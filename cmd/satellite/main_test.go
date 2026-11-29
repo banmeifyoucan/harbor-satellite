@@ -14,6 +14,7 @@ import (
 	"github.com/container-registry/harbor-satellite/internal/satellite"
 	runtime "github.com/container-registry/harbor-satellite/internal/satellite/container_runtime"
 	"github.com/container-registry/harbor-satellite/internal/satellite/proxy"
+	"github.com/container-registry/harbor-satellite/internal/satellite/proxy/cache"
 	"github.com/container-registry/harbor-satellite/internal/satellite/store"
 	"github.com/container-registry/harbor-satellite/pkg/config"
 	"github.com/google/go-containerregistry/pkg/registry"
@@ -53,7 +54,8 @@ func TestValidateSatelliteOptions(t *testing.T) {
 	}{
 		{name: "proxy mode", opts: SatelliteOptions{ProxyMode: proxy.ModeProxy, ProxyPort: 8585}},
 		{name: "replica mode", opts: SatelliteOptions{ProxyMode: proxy.ModeReplica, ProxyPort: 8585}},
-		{name: "invalid mode", opts: SatelliteOptions{ProxyMode: "cache", ProxyPort: 8585}, wantErr: "must be"},
+		{name: "cache mode", opts: SatelliteOptions{ProxyMode: proxy.ModeCache, ProxyPort: 8585}},
+		{name: "invalid mode", opts: SatelliteOptions{ProxyMode: "bogus", ProxyPort: 8585}, wantErr: "must be"},
 		{name: "zero port", opts: SatelliteOptions{ProxyMode: proxy.ModeProxy}, wantErr: "between 1 and 65535"},
 		{name: "port too large", opts: SatelliteOptions{ProxyMode: proxy.ModeProxy, ProxyPort: 65536}, wantErr: "between 1 and 65535"},
 		{name: "fallback only", opts: SatelliteOptions{ProxyMode: proxy.ModeProxy, ProxyPort: 8585, FallbackOnly: true}},
@@ -152,9 +154,34 @@ func TestProxyStoresPrioritizesBYORegistry(t *testing.T) {
 			LocalRegistryCredentials: config.RegistryCredentials{URL: "http://byor.example.com"},
 		},
 	})
-	local, remote, err := proxyStores(cm, t.TempDir())
+	local, remote, err := proxyStores(cm, proxy.ModeProxy, t.TempDir())
 	require.NoError(t, err)
 	require.IsType(t, &store.RegistryStore{}, local)
+	require.IsType(t, &store.RegistryStore{}, remote)
+}
+
+func TestProxyStoresRejectsCacheModeWithBYORegistry(t *testing.T) {
+	cm := newTestConfigManager(t, &config.Config{
+		StateConfig: config.StateConfig{RegistryCredentials: config.RegistryCredentials{URL: "http://harbor.example.com"}},
+		AppConfig: config.AppConfig{
+			BringOwnRegistry:         true,
+			UseUnsecure:              true,
+			LocalRegistryCredentials: config.RegistryCredentials{URL: "http://byor.example.com"},
+		},
+	})
+	_, _, err := proxyStores(cm, proxy.ModeCache, t.TempDir())
+	require.ErrorContains(t, err, "cache mode")
+	require.ErrorContains(t, err, "BYO registry")
+}
+
+func TestProxyStoresCacheModeUsesOCIStore(t *testing.T) {
+	cm := newTestConfigManager(t, &config.Config{
+		StateConfig: config.StateConfig{RegistryCredentials: config.RegistryCredentials{URL: "http://harbor.example.com"}},
+		AppConfig:   config.AppConfig{UseUnsecure: true},
+	})
+	local, remote, err := proxyStores(cm, proxy.ModeCache, t.TempDir())
+	require.NoError(t, err)
+	require.IsType(t, &store.OCIStore{}, local)
 	require.IsType(t, &store.RegistryStore{}, remote)
 }
 
@@ -175,7 +202,7 @@ func TestProxyStoresUseCredentialsRegisteredAfterStartup(t *testing.T) {
 		HarborRegistryURL: upstream.URL,
 		UseUnsecure:       true,
 	}})
-	local, remote, err := proxyStores(cm, t.TempDir())
+	local, remote, err := proxyStores(cm, proxy.ModeProxy, t.TempDir())
 	require.NoError(t, err)
 	require.IsType(t, &store.OCIStore{}, local)
 	artifact := store.Artifact{Name: "team/app", Tag: "missing"}
@@ -240,7 +267,7 @@ func startGatedProxyShutdown(t *testing.T, timeout string) (func(), <-chan error
 	log := zerolog.Nop()
 	shutdownDone := make(chan error, 1)
 	go func() {
-		shutdownDone <- gracefulShutdown(ctx, &log, &satellite.Satellite{}, server, group, timeout)
+		shutdownDone <- gracefulShutdown(ctx, &log, &satellite.Satellite{}, server, nil, group, timeout)
 	}()
 	return release, clientDone, shutdownDone
 }
@@ -253,8 +280,24 @@ func TestGracefulShutdownReturnsRuntimeError(t *testing.T) {
 	cancel()
 	log := zerolog.Nop()
 
-	err := gracefulShutdown(ctx, &log, &satellite.Satellite{}, nil, group, "1s")
+	err := gracefulShutdown(ctx, &log, &satellite.Satellite{}, nil, nil, group, "1s")
 	require.ErrorIs(t, err, want)
+}
+
+func TestGracefulShutdownSavesCacheRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), cache.FileName)
+	records := cache.New(path, time.Now)
+	records.RecordFill("team/app:latest")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	log := zerolog.Nop()
+
+	require.NoError(t, gracefulShutdown(ctx, &log, &satellite.Satellite{}, nil, records, &errgroup.Group{}, "1s"))
+
+	saved, err := cache.Load(path, time.Now)
+	require.NoError(t, err)
+	_, ok := saved.Get("team/app:latest")
+	require.True(t, ok)
 }
 
 func startTestProxyServer(
