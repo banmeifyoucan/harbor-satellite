@@ -18,6 +18,18 @@ func TestParseMode(t *testing.T) {
 	require.Equal(t, proxy.ModeReplica, mode)
 	require.False(t, mode.AllowsUpstreamPull())
 
-	_, err = proxy.ParseMode("cache")
+	mode, err = proxy.ParseMode("cache")
+	require.NoError(t, err)
+	require.Equal(t, proxy.ModeCache, mode)
+
+	mode, err = proxy.ParseMode(" CACHE ")
+	require.NoError(t, err)
+	require.Equal(t, proxy.ModeCache, mode)
+
+	_, err = proxy.ParseMode("bogus")
 	require.Error(t, err)
+}
+
+func TestModeCacheAllowsUpstreamPull(t *testing.T) {
+	require.True(t, proxy.ModeCache.AllowsUpstreamPull())
 }

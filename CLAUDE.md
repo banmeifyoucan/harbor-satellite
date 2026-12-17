@@ -49,13 +49,14 @@ go test ./... -v -count=1
 # Run a single test
 go test -v -run TestFunctionName ./path/to/package
 
-# Run E2E tests (main, BYO, SPIFFE; crash-recovery variants run separately)
+# Run E2E tests (main, BYO, SPIFFE, cache; crash-recovery variants run separately)
 task e2e
 
 # Run individual E2E variants
 task e2e-test               # Standard E2E (local OCI layout)
 task e2e-byo                # BYO registry E2E
 task e2e-spiffe             # SPIFFE join-token E2E
+task e2e-cache              # Proxy cache mode E2E (second pull makes no upstream requests)
 task e2e-crash-recovery     # Crash recovery with the local OCI store
 task e2e-crash-recovery-byo # Crash recovery with BYO registry
 ```
@@ -110,11 +111,11 @@ One Go module at the repository root (`github.com/container-registry/harbor-sate
 ### Satellite Component Structure
 
 - cmd/satellite/main.go: CLI flags and env vars, store setup, OCI proxy listener, CRI config application, direct-delivery setup, audit logger, config watcher, graceful shutdown
-- pkg/config/: Configuration management (ConfigManager), validation and default enforcement, path resolution, optional encryption on write
+- pkg/config/: Configuration management (ConfigManager), validation and default enforcement, path resolution (XDG/FHS store default), optional encryption on write
 - internal/satellite/satellite.go: Orchestration: picks token or SPIFFE ZTR, starts ZTR, state replication and status report schedulers, registers events
 - internal/satellite/state/: State fetching, replication, token and SPIFFE registration, status reporting, state persistence, direct delivery
 - internal/satellite/store/: `Store` interface (Pull, Fetch, Replicate, Delete); `OCIStore` (ORAS OCI image layout, default local store) and `RegistryStore` (ORAS remote repository, used for Harbor as the source and for a BYO registry as the local store)
-- internal/satellite/proxy/: Pull-only OCI Distribution proxy (ADR-0009): request parser and validation, handler chain, `proxy`/`replica` modes; `proxy/process/image/` is the pull handler
+- internal/satellite/proxy/: Pull-only OCI Distribution proxy (ADR-0009): request parser and validation, handler chain, `proxy`/`replica`/`cache` modes; `proxy/process/image/` is the pull handler, `proxy/cache/` holds the cache-mode fill records
 - internal/satellite/peers/: `EligiblePeers` builds the peer allow-list from `peer_distribution` (merges static_peers and gc_peers, applies the group filter). No caller outside tests yet; nothing dials peers
 - internal/satellite/events/: Event scheduler for GC-triggered one-shot jobs (currently only `refresh_credentials`)
 - internal/satellite/scheduler/: Interval scheduler (`@every <duration>` parsed into a time.Ticker, runs once immediately on start)
@@ -159,7 +160,7 @@ Configs: Named satellite app configs (intervals, metrics, BYO registry, registry
 
 State Replication: The satellite fetches its root state artifact (`satellite/satellite-state/<name>/state`) directly from Harbor with its robot credentials, then fetches each group state and replicates changes into the local store. GC is not on the replication data path.
 
-OCI Proxy: Unless `--fallback-only`, cmd/satellite always serves a pull-only OCI Distribution endpoint on `127.0.0.1:<proxy-port>` (default 8585, loopback hard-coded) backed by the same local store. `proxy` mode (default) fills a local miss from Harbor (GET replicates into the local store, HEAD only reads metadata); `replica` mode serves only replicated content. Push, delete, tag list, referrers and catalog return UNSUPPORTED. CEL policy and a `cache` mode from ADR-0009 are not implemented.
+OCI Proxy: Unless `--fallback-only`, cmd/satellite always serves a pull-only OCI Distribution endpoint on `127.0.0.1:<proxy-port>` (default 8585, loopback hard-coded) backed by the same local store. `proxy` mode (default) fills a local miss from Harbor (GET replicates into the local store, HEAD only reads metadata); `replica` mode serves only replicated content; `cache` mode fills a miss like `proxy` and also records each fill (fetched and last used times) in `cache-records.json` in the store directory. A GET fill is saved at once, hits only update memory, and changes are saved every minute and at shutdown. Cache mode needs the local OCI store and is rejected with a BYO registry. Tag TTL, retention and eviction for cached content are not implemented yet. Push, delete, tag list, referrers and catalog return UNSUPPORTED. CEL policy from ADR-0009 is not implemented.
 
 Registration (ZTR, Zero Touch Registration): Two mutually exclusive paths:
 - Token ZTR: Satellite POSTs `{"token": ...}` to `/satellites/ztr` and receives Harbor robot credentials and its state URL. Tokens expire after 24h and are deleted after a successful ZTR. Managed in state/registration_process.go.
@@ -177,7 +178,7 @@ Direct Delivery (experimental): `--direct-delivery` writes docker-save tarballs 
 
 ### Configuration Files
 
-Satellite config directory defaults to `os.UserConfigDir()/satellite` (`~/.config/satellite` on Linux, `~/Library/Application Support/satellite` on macOS), overridable via `--config-dir` / `CONFIG_DIR`. It contains `config.json`, `prev_config.json`, `state.json` and the OCI layout in `oci/` (override with `--registry-data-dir` / `REGISTRY_DATA_DIR`).
+Satellite config directory defaults to `os.UserConfigDir()/satellite` (`~/.config/satellite` on Linux, `~/Library/Application Support/satellite` on macOS), overridable via `--config-dir` / `CONFIG_DIR`. It contains `config.json`, `prev_config.json` and `state.json`. The OCI layout defaults to `$XDG_DATA_HOME/satellite/oci`, falling back to `~/.local/share/satellite/oci`, or `/var/lib/satellite/oci` as root (override with `--registry-data-dir` / `REGISTRY_DATA_DIR`). In cache mode the layout also holds `cache-records.json`.
 
 `config.json` has two sections:
 - state_config: Harbor robot credentials (`auth`) and the satellite state URL (`state`)
@@ -191,7 +192,7 @@ Config encryption is opt-in via `app_config.encrypt_config` (default false) and 
 
 Both binaries load `.env` from the working directory if present. Template: `.env.example`. Source of truth: `internal/shared/env/`.
 
-Satellite (each also has a CLI flag, see Satellite CLI Flags): TOKEN, GROUND_CONTROL_URL, HARBOR_REGISTRY_URL, USE_UNSECURE, SPIFFE_ENABLED, SPIFFE_ENDPOINT_SOCKET, SPIFFE_EXPECTED_SERVER_ID, BYO_REGISTRY, REGISTRY_URL, REGISTRY_USERNAME, REGISTRY_PASSWORD, CONFIG_DIR, REGISTRY_DATA_DIR, SHUTDOWN_TIMEOUT (30s), NO_REGISTRY_FALLBACK, DIRECT_DELIVERY, IMAGE_DIR, PROXY_MODE (proxy|replica, default proxy), PROXY_PORT (8585).
+Satellite (each also has a CLI flag, see Satellite CLI Flags): TOKEN, GROUND_CONTROL_URL, HARBOR_REGISTRY_URL, USE_UNSECURE, SPIFFE_ENABLED, SPIFFE_ENDPOINT_SOCKET, SPIFFE_EXPECTED_SERVER_ID, BYO_REGISTRY, REGISTRY_URL, REGISTRY_USERNAME, REGISTRY_PASSWORD, CONFIG_DIR, REGISTRY_DATA_DIR, SHUTDOWN_TIMEOUT (30s), NO_REGISTRY_FALLBACK, DIRECT_DELIVERY, IMAGE_DIR, PROXY_MODE (proxy|replica|cache, default proxy), PROXY_PORT (8585).
 
 Ground Control:
 - Harbor: HARBOR_URL, HARBOR_USERNAME, HARBOR_PASSWORD, ROBOT_DURATION_DAYS (30), SKIP_HARBOR_HEALTH_CHECK (false, testing only)
@@ -203,7 +204,7 @@ Ground Control:
 - SPIRE: EMBEDDED_SPIRE_ENABLED, SPIRE_DATA_DIR, SPIRE_TRUST_DOMAIN, SPIRE_BIND_ADDRESS, SPIRE_SERVER_SOCKET, SPIRE_SERVER_ADDRESS, SPIRE_SERVER_PORT (8081)
 - Audit: AUDIT_LOG_ENABLED (false), AUDIT_SYSLOG_ENABLED (true), AUDIT_SYSLOG_TARGET (daemon|network|file, default file), AUDIT_SYSLOG_TAG, AUDIT_SYSLOG_SOCKET_PATH, AUDIT_SYSLOG_NETWORK, AUDIT_SYSLOG_ADDRESS, AUDIT_SYSLOG_FILE_PATH, AUDIT_SYSLOG_FILE_MAX_SIZE_MB/MAX_BACKUPS/MAX_AGE_DAYS/COMPRESS, AUDIT_OTEL_ENDPOINT, AUDIT_TRUST_FORWARDED_HEADERS
 
-Ground Control CLI (`groundcontrol`): flags `--server` (default https://localhost:8080/), `--token`, `--timeout`, `--insecure`, `--config`; env prefix `GROUND_CONTROL_` (GROUND_CONTROL_URL, GROUND_CONTROL_TOKEN). Passwords only via env: GROUND_CONTROL_PASSWORD, GROUND_CONTROL_USER_PASSWORD, GROUND_CONTROL_CURRENT_PASSWORD, GROUND_CONTROL_NEW_PASSWORD.
+Ground Control CLI (`groundcontrol`): flags `--server` (default https://localhost:8080/), `--token`, `--timeout`, `--insecure`, `--config`; env prefix `GROUND_CONTROL_` (GROUND_CONTROL_URL, GROUND_CONTROL_TOKEN). `auth whoami` prints the stored session (server, username, expiry) and exits non-zero when none is stored. Passwords only via env: GROUND_CONTROL_PASSWORD, GROUND_CONTROL_USER_PASSWORD, GROUND_CONTROL_CURRENT_PASSWORD, GROUND_CONTROL_NEW_PASSWORD.
 
 ### Authentication
 
@@ -266,7 +267,7 @@ Flags default to their env var equivalents (see internal/shared/env/harbor-satel
 - `--shutdown-timeout` / `SHUTDOWN_TIMEOUT` (30s)
 - `--no-registry-fallback` / `NO_REGISTRY_FALLBACK`
 - `--fallback-only`: Apply CRI fallback configs and exit, no env var; rejected together with an explicit `--proxy-mode` / `PROXY_MODE`
-- `--proxy-mode` / `PROXY_MODE` (proxy|replica), `--proxy-port` / `PROXY_PORT` (8585)
+- `--proxy-mode` / `PROXY_MODE` (proxy|replica|cache; cache is rejected with `--byo-registry`), `--proxy-port` / `PROXY_PORT` (8585)
 - `--direct-delivery` / `DIRECT_DELIVERY`, `--image-dir` / `IMAGE_DIR`: experimental k3s/RKE2 tarball delivery
 
 ### Container Runtime Integration
@@ -290,13 +291,13 @@ The satellite watches `config.json`. Log level, state replication interval and a
 - Unit tests colocated with source files (*_test.go)
 - E2E tests are Taskfile-driven shell flows (taskfiles/e2e.yml), not Go tests
 - E2E compose stacks: `test/e2e/docker/docker-compose.yml`, `test/e2e/docker/docker-compose.spiffe.yml`
-- Test configs in test/e2e/testconfig/, fixtures in test/e2e/testdata/
+- Test configs in test/e2e/testconfig/, fixtures in test/e2e/testdata/, helper scripts in test/e2e/scripts/
 - GC handler tests use go-sqlmock
 
 ## CI/CD
 
 GitHub Actions workflows:
-- .github/workflows/test.yaml (PRs): unit tests + Codecov (ubuntu-latest); govulncheck, GoReleaser snapshot, satellite and GC builds, E2E main, BYO, SPIFFE (all ubuntu-latest). Crash-recovery E2E is not run in CI
+- .github/workflows/test.yaml (PRs): unit tests + Codecov (ubuntu-latest); govulncheck, GoReleaser snapshot, satellite and GC builds, E2E main, BYO, SPIFFE, cache (all ubuntu-latest). Crash-recovery E2E is not run in CI
 - .github/workflows/lint.yaml (PRs): golangci-lint v2.12.2 binary on ubuntu-latest, called directly rather than through `task lint-report`
 - .github/workflows/release.yaml (push to main and `v*.*.*` tags, ubuntu-latest): per-arch builds (linux amd64/arm64/ppc64le/s390x/riscv64) of the `satellite` and `ground-control` images to `${REGISTRY_ADDRESS}/${PROJECT_NAME}` from repository variables (README: registry.goharbor.io/harbor-satellite), multi-arch manifest, Cosign keyless signing; tags additionally run `task release` (GoReleaser)
 - .github/workflows/labeler.yaml (`pull_request_target`, ubuntu-latest): auto-labels PRs (documentation for *.md, golang for *.go)
@@ -313,7 +314,7 @@ ADRs in docs/decisions/:
 - PDR-0005: SPIFFE identity and security (accepted)
 - ADR-0006: Satellite lifecycle states (proposed; not implemented)
 - ADR-0007, ADR-0008: PARSEC hardware-backed identity and bootstrapping flow (deprecated; PARSEC code was removed in #526). Related proposal in docs/proposals/
-- ADR-0009: ORAS OCI storage and a policy-enforcing transparent proxy (proposed; ORAS store #648, proxy package #649, wired with proxy/replica modes in #654; CEL policy and cache mode not implemented). Its Implementation Status table predates #654
+- ADR-0009: ORAS OCI storage and a policy-enforcing transparent proxy (proposed; ORAS store #648, proxy package #649, wired with proxy/replica modes in #654; cache mode records fills but has no TTL or eviction yet; CEL policy not implemented). Its Implementation Status table predates #654
 - ADR-0010: Peer-to-peer distribution between satellites (proposed; config block #674 and peer roster #676 only)
 - groundcontrol-internal-package-migration.md: moving GC into the root module (done)
 
@@ -344,7 +345,8 @@ State replication in internal/satellite/state/ and internal/satellite/store/:
 - store/store.go: Backend-neutral `Store` contract shared with the OCI proxy
 - store/oci.go: Replicating OCI graphs into the local image layout (ORAS)
 - store/registry.go: Remote registry store (ORAS) for Harbor and BYO registries
-- proxy/process/image/pull.go: Proxy pull path; proxy-mode misses replicate through the same `Store.Replicate`
+- proxy/process/image/pull.go: Proxy pull path; proxy- and cache-mode misses replicate through the same `Store.Replicate`
+- proxy/cache/records.go: Cache-mode fill and last-used records (`cache-records.json`)
 - direct_delivery.go: k3s/RKE2 tarball delivery
 - registration_process.go, spiffe_registration.go: Token and SPIFFE ZTR
 - reporting_process.go, report.go, catalog.go: Heartbeat, metrics, cached image list (BYO only)
