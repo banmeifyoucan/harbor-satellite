@@ -147,7 +147,7 @@ func TestLoadSatellitePreservesExplicitZeroProxyPort(t *testing.T) {
 }
 
 func TestLoadSatelliteRejectsInvalidProxyMode(t *testing.T) {
-	t.Setenv("PROXY_MODE", "cache")
+	t.Setenv("PROXY_MODE", "bogus")
 	if err := LoadSatellite(); err == nil {
 		t.Fatal("LoadSatellite() accepted an invalid proxy mode")
 	}
